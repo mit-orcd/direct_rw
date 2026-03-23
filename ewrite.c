@@ -1,10 +1,10 @@
 #define _GNU_SOURCE
 #include <fcntl.h>
 #include <limits.h>
+#include <numa.h>
+#include <sched.h>
 #include <stdio.h>
 #include <stdlib.h>
-#include <sched.h>
-#include <numa.h>
 #include <string.h>
 #include <unistd.h>
 
@@ -72,6 +72,17 @@ int choose_numa_node_for_buffer(size_t needed_bytes) {
   return best;
 }
 
+static void cleanup_buffer(char *buffer, int used_numa, size_t block_size) {
+  if (buffer == NULL)
+    return;
+
+  if (used_numa == 1) {
+    numa_free(buffer, block_size);
+  } else {
+    free(buffer);
+  }
+}
+
 int main(int argc, char **argv) {
   if (argc < 2) {
     printf("Usage: %s <path> [block count [block size]]\n", argv[0]);
@@ -102,9 +113,10 @@ int main(int argc, char **argv) {
     }
 
     if (block_size % PAGESIZE != 0) {
-      fprintf(stderr,
-              "...bust: block size in bytes must be multiples of page size %d\n",
-              PAGESIZE);
+      fprintf(
+          stderr,
+          "...bust: block size in bytes must be multiples of page size %d\n",
+          PAGESIZE);
       return 1;
     }
   }
@@ -149,12 +161,23 @@ int main(int argc, char **argv) {
   int fp = open(argv[1], O_CREAT | O_TRUNC | O_WRONLY | O_DIRECT, S_IRWXU);
   if (fp < 0) {
     perror("open");
-    if (used_numa == 1) {
-      numa_free(buffer, (size_t)block_size);
-    } else {
-      free(buffer);
-    }
+    cleanup_buffer(buffer, used_numa, (size_t)block_size);
     return 1;
+  }
+
+  int rc = posix_fadvise(fp, 0, 0, POSIX_FADV_DONTNEED);
+  if (rc != 0) {
+    fprintf(stderr, "posix_fadvise(DONTNEED) before write: %s\n", strerror(rc));
+  }
+
+  rc = posix_fadvise(fp, 0, 0, POSIX_FADV_SEQUENTIAL);
+  if (rc != 0) {
+    fprintf(stderr, "posix_fadvise(SEQUENTIAL): %s\n", strerror(rc));
+  }
+
+  rc = posix_fadvise(fp, 0, 0, POSIX_FADV_NOREUSE);
+  if (rc != 0) {
+    fprintf(stderr, "posix_fadvise(NOREUSE): %s\n", strerror(rc));
   }
 
   ssize_t bytes_written = 0;
@@ -165,11 +188,7 @@ int main(int argc, char **argv) {
     if (bytes_written < 0) {
       perror("write");
       close(fp);
-      if (used_numa == 1) {
-        numa_free(buffer, (size_t)block_size);
-      } else {
-        free(buffer);
-      }
+      cleanup_buffer(buffer, used_numa, (size_t)block_size);
       return 1;
     }
 
@@ -177,24 +196,27 @@ int main(int argc, char **argv) {
       fprintf(stderr, "...bust: short write: got %zd expected %ld\n",
               bytes_written, block_size);
       close(fp);
-      if (used_numa == 1) {
-        numa_free(buffer, (size_t)block_size);
-      } else {
-        free(buffer);
-      }
+      cleanup_buffer(buffer, used_numa, (size_t)block_size);
       return 1;
     }
 
     total_written += (unsigned long long)bytes_written;
   }
 
-  close(fp);
-
-  if (used_numa == 1) {
-    numa_free(buffer, (size_t)block_size);
-  } else {
-    free(buffer);
+  if (fdatasync(fp) != 0) {
+    perror("fdatasync");
+    close(fp);
+    cleanup_buffer(buffer, used_numa, (size_t)block_size);
+    return 1;
   }
+
+  rc = posix_fadvise(fp, 0, 0, POSIX_FADV_DONTNEED);
+  if (rc != 0) {
+    fprintf(stderr, "posix_fadvise(DONTNEED) after write: %s\n", strerror(rc));
+  }
+
+  close(fp);
+  cleanup_buffer(buffer, used_numa, (size_t)block_size);
 
   printf("%llu\n", total_written);
   return 0;

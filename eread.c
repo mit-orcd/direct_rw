@@ -1,10 +1,11 @@
 #define _GNU_SOURCE
 #include <fcntl.h>
 #include <limits.h>
-#include <stdio.h>
-#include <stdlib.h>
 #include <numa.h>
 #include <sched.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
 #include <unistd.h>
 
 #define PAGESIZE 4096
@@ -77,7 +78,6 @@ int main(int argc, char **argv) {
   }
 
   const char *path = argv[1];
-
   long block_count = -1;               // -1 = read until EOF
   long block_size = DEFAULT_BLOCKSIZE; // default 1 MiB
 
@@ -96,7 +96,7 @@ int main(int argc, char **argv) {
       block_size = PAGESIZE;
 
     if (block_size > UINT_MAX) {
-      fprintf(stderr, "...bust: block size %lu > %u\n", block_size, UINT_MAX);
+      fprintf(stderr, "...bust: block size %ld > %u\n", block_size, UINT_MAX);
       return 1;
     }
 
@@ -106,8 +106,7 @@ int main(int argc, char **argv) {
     }
   }
 
-  // aligned buffer for O_DIRECT
-  int node = choose_numa_node_for_buffer(block_size);
+  int node = choose_numa_node_for_buffer((size_t)block_size);
   char *buffer = NULL;
   int used_numa = 0;
 
@@ -118,20 +117,20 @@ int main(int argc, char **argv) {
       printf("...info: bound process to NUMA node %d\n", node);
     }
 
-    buffer = numa_alloc_onnode(block_size, node);
+    buffer = (char *)numa_alloc_onnode((size_t)block_size, node);
     if (buffer != NULL) {
       used_numa = 1;
       printf("...info: allocated buffer on node %d\n", node);
     } else {
       printf("...warn: numa_alloc_onnode failed on node %d\n", node);
-      if (posix_memalign((void **)&buffer, PAGESIZE, block_size) != 0) {
+      if (posix_memalign((void **)&buffer, PAGESIZE, (size_t)block_size) != 0) {
         perror("posix_memalign");
         return 1;
       }
       printf("...info: fallback allocation\n");
     }
   } else {
-    if (posix_memalign((void **)&buffer, PAGESIZE, block_size) != 0) {
+    if (posix_memalign((void **)&buffer, PAGESIZE, (size_t)block_size) != 0) {
       perror("posix_memalign");
       return 1;
     }
@@ -142,11 +141,21 @@ int main(int argc, char **argv) {
   if (fd < 0) {
     perror("open");
     if (used_numa == 1) {
-      numa_free(buffer, block_size);
+      numa_free(buffer, (size_t)block_size);
     } else {
       free(buffer);
     }
     return 1;
+  }
+
+  int rc = posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
+  if (rc != 0) {
+    fprintf(stderr, "posix_fadvise(DONTNEED) before read: %s\n", strerror(rc));
+  }
+
+  rc = posix_fadvise(fd, 0, 0, POSIX_FADV_RANDOM);
+  if (rc != 0) {
+    fprintf(stderr, "posix_fadvise(RANDOM): %s\n", strerror(rc));
   }
 
   ssize_t bytes_read;
@@ -158,13 +167,13 @@ int main(int argc, char **argv) {
     if (block_count > 0 && blocks_done >= block_count)
       break;
 
-    bytes_read = read(fd, buffer, block_size);
+    bytes_read = read(fd, buffer, (size_t)block_size);
 
     if (bytes_read < 0) {
       perror("read");
       close(fd);
       if (used_numa == 1) {
-        numa_free(buffer, block_size);
+        numa_free(buffer, (size_t)block_size);
       } else {
         free(buffer);
       }
@@ -179,10 +188,14 @@ int main(int argc, char **argv) {
     blocks_done++;
   }
 
-  // safe last-byte reporting
+  rc = posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
+  if (rc != 0) {
+    fprintf(stderr, "posix_fadvise(DONTNEED) after read: %s\n", strerror(rc));
+  }
+
   if (last_read >= 2) {
-    unsigned long long lpos1 = last_read - 1;
-    unsigned long long lpos2 = last_read - 2;
+    unsigned long long lpos1 = (unsigned long long)last_read - 1;
+    unsigned long long lpos2 = (unsigned long long)last_read - 2;
 
     printf("%llu bytes read, last two bytes: %.2x %.2x\n", total_read,
            (unsigned char)buffer[lpos2], (unsigned char)buffer[lpos1]);
@@ -196,9 +209,10 @@ int main(int argc, char **argv) {
   close(fd);
 
   if (used_numa == 1) {
-    numa_free(buffer, block_size);
+    numa_free(buffer, (size_t)block_size);
   } else {
     free(buffer);
   }
+
   return 0;
 }
