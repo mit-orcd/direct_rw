@@ -1,143 +1,196 @@
-#define _GNU_SOURCE
+#include "bench_args.h"
+#include "bench_numa.h"
+#include "bench_time.h"
+
+#include <errno.h>
 #include <fcntl.h>
-#include <limits.h>
-#include <numa.h>
-#include <sched.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <time.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
-#define PAGESIZE 4096
-#define BLOCKSIZE 1048576
-#define BLOCKCOUNT 1024
+struct write_worker_args {
+  int fd;
+  const char *buffer;
+  size_t block_size;
+  long start_block;
+  long end_block;
+  ssize_t error_code;
+  long error_block_index;
+  ssize_t short_write_size;
+};
 
-// ---------------- TIME ----------------
+static int get_writer_count_from_env(void) {
+  const char *env_value = getenv("DIRECT_RW_WRITERS");
+  char *endptr;
+  long parsed;
 
-static double now_sec() {
-  struct timespec ts;
-  clock_gettime(CLOCK_MONOTONIC, &ts);
-  return ts.tv_sec + ts.tv_nsec / 1e9;
-}
+  if (!env_value)
+    return 0;
 
-// ---------------- NUMA ----------------
-
-int choose_numa_node_for_buffer(size_t needed_bytes) {
-  if (numa_available() < 0) {
-    printf("...info: NUMA not available, using default allocation\n");
+  errno = 0;
+  parsed = strtol(env_value, &endptr, 10);
+  if (errno != 0 || endptr == env_value || *endptr != '\0' || parsed < 1) {
+    fprintf(stderr,
+            "...bust: DIRECT_RW_WRITERS must be an integer >= 1\n");
     return -1;
   }
 
-  int cpu = sched_getcpu();
-  int local = (cpu >= 0) ? numa_node_of_cpu(cpu) : -1;
+  if (parsed > INT_MAX) {
+    fprintf(stderr,
+            "...bust: DIRECT_RW_WRITERS too large\n");
+    return -1;
+  }
 
-  printf("...info: current CPU %d, local NUMA node %d\n", cpu, local);
+  return (int)parsed;
+}
 
-  if (local >= 0) {
-    long long freep = 0;
-    long long sizep = numa_node_size64(local, &freep);
+static void *write_worker_main(void *arg) {
+  struct write_worker_args *worker = (struct write_worker_args *)arg;
 
-    if (sizep >= 0 &&
-        freep >= 0 &&
-        (unsigned long long)freep >= needed_bytes) {
-      printf("...info: selecting local node %d\n", local);
-      return local;
+  worker->error_code = 0;
+  worker->error_block_index = -1;
+  worker->short_write_size = 0;
+
+  for (long block = worker->start_block; block < worker->end_block; block++) {
+    off_t offset = (off_t)block * (off_t)worker->block_size;
+    ssize_t written = pwrite(worker->fd, worker->buffer, worker->block_size, offset);
+
+    if (written < 0) {
+      worker->error_code = errno;
+      worker->error_block_index = block;
+      return NULL;
+    }
+
+    if ((size_t)written != worker->block_size) {
+      worker->error_code = 0;
+      worker->error_block_index = block;
+      worker->short_write_size = written;
+      return NULL;
     }
   }
 
-  int best = -1;
-  long long best_free = -1;
+  return NULL;
+}
 
-  for (int node = 0; node <= numa_max_node(); node++) {
-    if (!numa_bitmask_isbitset(numa_all_nodes_ptr, node))
-      continue;
+static int prepare_parallel_file_space(int fd,
+                                       long block_count,
+                                       size_t block_size) {
+  off_t total_bytes = (off_t)block_count * (off_t)block_size;
+  int rc;
 
-    long long freep = 0;
-    long long sizep = numa_node_size64(node, &freep);
-    if (sizep < 0 || freep < 0)
-      continue;
+  rc = posix_fallocate(fd, 0, total_bytes);
+  if (rc == 0)
+    return 0;
 
-    if ((unsigned long long)freep >= needed_bytes && freep > best_free) {
-      best = node;
-      best_free = freep;
+  if (rc == EOPNOTSUPP || rc == ENOSYS) {
+    if (ftruncate(fd, total_bytes) != 0) {
+      perror("ftruncate");
+      return 1;
     }
+    return 0;
   }
 
-  return best;
+  errno = rc;
+  perror("posix_fallocate");
+  return 1;
 }
 
-// ---------------- CLEANUP ----------------
+static int run_parallel_writes(int fd,
+                               const char *buffer,
+                               long block_count,
+                               size_t block_size,
+                               int writer_count) {
+  pthread_t *threads;
+  struct write_worker_args *workers;
+  int result = 0;
+  int created = 0;
 
-static void cleanup(char *buffer, int used_numa, size_t size) {
-  if (!buffer)
-    return;
-
-  if (used_numa)
-    numa_free(buffer, size);
-  else
-    free(buffer);
-}
-
-// ---------------- MAIN ----------------
-
-int main(int argc, char **argv) {
-  if (argc < 2) {
-    printf("Usage: %s <path> [block count [block size]]\n", argv[0]);
+  threads = calloc((size_t)writer_count, sizeof(*threads));
+  workers = calloc((size_t)writer_count, sizeof(*workers));
+  if (!threads || !workers) {
+    perror("calloc");
+    free(threads);
+    free(workers);
     return 1;
   }
 
-  long block_count = BLOCKCOUNT;
-  if (argc > 2) {
-    block_count = strtol(argv[2], NULL, 10);
-    if (block_count < 1)
-      block_count = 1;
-  }
+  for (int i = 0; i < writer_count; i++) {
+    long start_block = (block_count * i) / writer_count;
+    long end_block = (block_count * (i + 1)) / writer_count;
 
-  long block_size = BLOCKSIZE;
-  if (argc > 3) {
-    block_size = strtol(argv[3], NULL, 10);
+    workers[i].fd = fd;
+    workers[i].buffer = buffer;
+    workers[i].block_size = block_size;
+    workers[i].start_block = start_block;
+    workers[i].end_block = end_block;
 
-    if (block_size < PAGESIZE)
-      block_size = PAGESIZE;
-
-    if (block_size > UINT_MAX) {
-      fprintf(stderr, "...bust: block size too large\n");
-      return 1;
+    if (pthread_create(&threads[i], NULL, write_worker_main, &workers[i]) != 0) {
+      perror("pthread_create");
+      result = 1;
+      created = i;
+      goto join_threads;
     }
 
-    if (block_size % PAGESIZE != 0) {
-      fprintf(stderr, "...bust: block size must align to %d\n", PAGESIZE);
-      return 1;
-    }
+    created = i + 1;
   }
 
-  // -------- NUMA allocation --------
-
-  int node = choose_numa_node_for_buffer((size_t)block_size);
-  char *buffer = NULL;
-  int used_numa = 0;
-
-  if (node >= 0) {
-    numa_run_on_node(node);
-
-    buffer = numa_alloc_onnode((size_t)block_size, node);
-    if (buffer) {
-      used_numa = 1;
+join_threads:
+  for (int i = 0; i < created; i++) {
+    if (pthread_join(threads[i], NULL) != 0) {
+      perror("pthread_join");
+      result = 1;
     }
   }
 
-  if (!buffer) {
-    if (posix_memalign((void **)&buffer, PAGESIZE, (size_t)block_size) != 0) {
-      perror("posix_memalign");
-      return 1;
+  if (result == 0) {
+    for (int i = 0; i < created; i++) {
+      if (workers[i].error_code != 0) {
+        errno = (int)workers[i].error_code;
+        perror("pwrite");
+        result = 1;
+        break;
+      }
+
+      if (workers[i].error_block_index >= 0) {
+        fprintf(stderr,
+                "...bust: short write: got %zd expected %zu\n",
+                workers[i].short_write_size,
+                block_size);
+        result = 1;
+        break;
+      }
     }
   }
+
+  free(threads);
+  free(workers);
+  return result;
+}
+
+int main(int argc, char **argv) {
+  struct bench_config config;
+  struct bench_buffer buffer;
+  int writer_count;
+
+  if (parse_bench_config(argc, argv, &config) != 0)
+    return 1;
+
+  if (alloc_bench_buffer(&buffer, (size_t)config.block_size) != 0)
+    return 1;
 
   // Fill buffer
   srand(0);
-  for (long i = 0; i < block_size; i++) {
-    buffer[i] = 65 + rand() % 26;
+  for (long i = 0; i < config.block_size; i++) {
+    buffer.ptr[i] = 65 + rand() % 26;
+  }
+
+  writer_count = get_writer_count_from_env();
+  if (writer_count < 0) {
+    free_bench_buffer(&buffer);
+    return 1;
   }
 
   // -------- OPEN --------
@@ -146,10 +199,10 @@ int main(int argc, char **argv) {
 
   printf("...info: open flags: O_CREAT | O_TRUNC | O_WRONLY | O_DIRECT (create if missing, truncate existing file, write only, direct I/O, no page cache)\n");
 
-  int fd = open(argv[1], flags, S_IRWXU);
+  int fd = open(config.path, flags, S_IRWXU);
   if (fd < 0) {
     perror("open");
-    cleanup(buffer, used_numa, block_size);
+    free_bench_buffer(&buffer);
     return 1;
   }
 
@@ -166,25 +219,48 @@ int main(int argc, char **argv) {
   ssize_t written_bytes;
   unsigned long long total = 0;
 
-  for (long i = 0; i < block_count; i++) {
-    written_bytes = write(fd, buffer, (size_t)block_size);
+  if (prepare_parallel_file_space(fd,
+                                  config.block_count,
+                                  (size_t)config.block_size) != 0) {
+    close(fd);
+    free_bench_buffer(&buffer);
+    return 1;
+  }
 
-    if (written_bytes < 0) {
-      perror("write");
+  if (writer_count == 0) {
+    for (long i = 0; i < config.block_count; i++) {
+      written_bytes = write(fd, buffer.ptr, (size_t)config.block_size);
+
+      if (written_bytes < 0) {
+        perror("write");
+        close(fd);
+        free_bench_buffer(&buffer);
+        return 1;
+      }
+
+      if (written_bytes != config.block_size) {
+        fprintf(stderr, "...bust: short write: got %zd expected %ld\n",
+                written_bytes, config.block_size);
+        close(fd);
+        free_bench_buffer(&buffer);
+        return 1;
+      }
+
+      total += (unsigned long long)written_bytes;
+    }
+  } else {
+    if (run_parallel_writes(fd,
+                            buffer.ptr,
+                            config.block_count,
+                            (size_t)config.block_size,
+                            writer_count) != 0) {
       close(fd);
-      cleanup(buffer, used_numa, block_size);
+      free_bench_buffer(&buffer);
       return 1;
     }
 
-    if (written_bytes != block_size) {
-      fprintf(stderr, "...bust: short write: got %zd expected %ld\n",
-              written_bytes, block_size);
-      close(fd);
-      cleanup(buffer, used_numa, block_size);
-      return 1;
-    }
-
-    total += (unsigned long long)written_bytes;
+    total = (unsigned long long)config.block_count *
+            (unsigned long long)config.block_size;
   }
 
   double t2 = now_sec();
@@ -196,7 +272,7 @@ int main(int argc, char **argv) {
   if (fdatasync(fd) != 0) {
     perror("fdatasync");
     close(fd);
-    cleanup(buffer, used_numa, block_size);
+    free_bench_buffer(&buffer);
     return 1;
   }
 
@@ -206,25 +282,25 @@ int main(int argc, char **argv) {
 
   // -------- LAST-BYTE CHECK --------
 
-  if (block_size >= 2) {
-    unsigned long long lpos1 = (unsigned long long)block_size - 1;
-    unsigned long long lpos2 = (unsigned long long)block_size - 2;
+  if (config.block_size >= 2) {
+    unsigned long long lpos1 = (unsigned long long)config.block_size - 1;
+    unsigned long long lpos2 = (unsigned long long)config.block_size - 2;
 
     printf("%llu bytes written, last two bytes: %.2x %.2x\n",
            total,
-           (unsigned char)buffer[lpos2],
-           (unsigned char)buffer[lpos1]);
+           (unsigned char)buffer.ptr[lpos2],
+           (unsigned char)buffer.ptr[lpos1]);
 
     printf("%llu bytes written, last two chars: %c %c\n",
            total,
-           buffer[lpos2],
-           buffer[lpos1]);
+           buffer.ptr[lpos2],
+           buffer.ptr[lpos1]);
   } else {
     printf("%llu bytes written\n", total);
   }
 
   close(fd);
-  cleanup(buffer, used_numa, block_size);
+  free_bench_buffer(&buffer);
 
   double write_time = t2 - t1;
   double sync_time = t4 - t3;
