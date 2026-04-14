@@ -21,6 +21,7 @@ The code is intentionally simple and low-level. It is designed for storage bench
 - Page-aligned buffers suitable for direct I/O
 - Configurable block size and block count
 - Per-job timing output in CSV form
+- Per-I/O latency statistics including `avg`, `min`, `max`, `p50`, `p95`, and `p99`
 - Multi-file parallel orchestration through shell scripts
 - Optional threaded write mode in `ewrite` via `DIRECT_RW_WRITERS`
 - File preallocation in `ewrite` before data writes begin
@@ -99,6 +100,7 @@ Notes:
 - the file is opened with `O_CREAT | O_TRUNC | O_WRONLY | O_DIRECT`
 - the write path uses `posix_fadvise(..., DONTNEED)`, `SEQUENTIAL`, and `NOREUSE`
 - the program prints the last two bytes and characters from the buffer
+- the program also prints per-I/O write latency statistics in milliseconds
 - the final output line is:
 
 ```text
@@ -130,10 +132,11 @@ Notes:
 - the file is opened with `O_RDONLY | O_DIRECT`
 - the read path uses `posix_fadvise(..., DONTNEED)`, `RANDOM`, and `NOREUSE`
 - reading stops on EOF or short read
+- the program also prints per-I/O read latency statistics in milliseconds
 - the final output line is:
 
 ```text
-<read_time_seconds>,<cache_drop_hint_time_seconds>
+<read_time_seconds>,<cache_drop_hint_time_seconds>,<bytes_read>
 ```
 
 Example:
@@ -146,10 +149,12 @@ Example:
 
 The shell wrappers launch one benchmark process per file and then summarize the timing results across all successful jobs.
 
+When called with `--verbose`, the wrappers relay each benchmark's per-I/O latency line before the final aggregate summary. `eread.sh` computes total volume from the actual bytes each job reports, so EOF and short reads are reflected in the summary.
+
 ### `ewrite.sh`
 
 ```bash
-./ewrite.sh <directory> [first_index [last_index [block_count [block_size]]]]
+./ewrite.sh [--verbose] <directory> [first_index [last_index [block_count [block_size]]]]
 ```
 
 Defaults:
@@ -175,6 +180,8 @@ Example:
 
 The script reports:
 
+- one per-file write-latency line for each successful job when called with `--verbose`
+- one aggregate write-latency summary across all successful jobs, including standard deviation
 - total elapsed wall-clock time
 - jobs started and succeeded
 - total GiB written
@@ -187,7 +194,7 @@ The script reports:
 ### `eread.sh`
 
 ```bash
-./eread.sh <directory> [first_index [last_index [block_count [block_size]]]]
+./eread.sh [--verbose] <directory> [first_index [last_index [block_count [block_size]]]]
 ```
 
 Defaults are the same as `ewrite.sh`.
@@ -200,6 +207,8 @@ Example:
 
 The script reports:
 
+- one per-file read-latency line for each successful job when called with `--verbose`
+- one aggregate read-latency summary across all successful jobs, including standard deviation
 - total elapsed wall-clock time
 - jobs started and succeeded
 - total GiB read
@@ -238,12 +247,13 @@ Important details:
 
 ## NUMA Behavior
 
-Both binaries try to allocate the I/O buffer on a NUMA node with enough free memory.
+Both binaries try to keep execution and buffer placement close together on NUMA systems.
 
 Current behavior:
 
+- the process first tries to pin itself to the CPU it is currently running on
 - if NUMA is not available, allocation falls back to standard aligned memory
-- if NUMA is available, the code prefers the local node when enough free space exists
+- if NUMA is available, the code prefers the NUMA node local to that CPU when enough free space exists
 - otherwise it searches for another node with sufficient free space
 - if NUMA allocation fails, it falls back to `posix_memalign()`
 
@@ -302,9 +312,30 @@ DIRECT_RW_WRITERS=8 ./ewrite.sh /mnt/fstor007/erbmi1/001 1 24 8192 1048576
 Each C binary prints a few informational lines and ends with a machine-parsable CSV timing line:
 
 - `ewrite`: `write_time,fdatasync_time`
-- `eread`: `read_time,cache_drop_time`
+- `eread`: `read_time,cache_drop_time,bytes_read`
 
 The shell wrappers rely on that final CSV line when computing summaries.
+
+When launched through the shell wrappers, each benchmark process also writes raw per-I/O latency samples to a temporary sidecar file so the wrapper can compute true aggregate latency percentiles across all successful jobs.
+
+## Latency Statistics
+
+Both binaries print per-I/O latency statistics before the final CSV timing line.
+
+Reported fields:
+
+- `avg`: arithmetic mean latency
+- `stddev`: standard deviation across all per-I/O latency samples
+- `min`: fastest I/O
+- `max`: slowest I/O
+- `p50`: median latency
+- `p95`: 95th percentile latency
+- `p99`: 99th percentile latency
+
+The latency values are reported in milliseconds.
+
+For `ewrite`, each sample corresponds to one block-sized `write()` or `pwrite()`.
+For `eread`, each sample corresponds to one successful block-sized or final short `read()`.
 
 ## Limitations
 

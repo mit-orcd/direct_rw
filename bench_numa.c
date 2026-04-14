@@ -1,9 +1,11 @@
 #include "bench_numa.h"
 
+#include <errno.h>
 #include <numa.h>
 #include <sched.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 
 int choose_numa_node_for_buffer(size_t needed_bytes) {
   if (numa_available() < 0) {
@@ -49,26 +51,56 @@ int choose_numa_node_for_buffer(size_t needed_bytes) {
   return best;
 }
 
+static int pin_process_to_cpu(int cpu) {
+  cpu_set_t cpuset;
+
+  if (cpu < 0)
+    return -1;
+
+  CPU_ZERO(&cpuset);
+  CPU_SET(cpu, &cpuset);
+
+  if (sched_setaffinity(0, sizeof(cpuset), &cpuset) != 0) {
+    fprintf(stderr,
+            "...warn: sched_setaffinity(cpu %d) failed: %s\n",
+            cpu,
+            strerror(errno));
+    return -1;
+  }
+
+  printf("...info: pinned process to CPU %d\n", cpu);
+  return 0;
+}
+
 int alloc_bench_buffer(struct bench_buffer *buffer, size_t size) {
+  int cpu;
   int node;
+  int rc;
 
   buffer->ptr = NULL;
   buffer->used_numa = 0;
   buffer->size = size;
 
+  cpu = sched_getcpu();
+  if (cpu >= 0)
+    pin_process_to_cpu(cpu);
+  else
+    printf("...info: could not determine current CPU, leaving process unpinned\n");
+
   node = choose_numa_node_for_buffer(size);
 
   if (node >= 0) {
-    numa_run_on_node(node);
-
     buffer->ptr = numa_alloc_onnode(size, node);
     if (buffer->ptr)
       buffer->used_numa = 1;
   }
 
   if (!buffer->ptr) {
-    if (posix_memalign((void **)&buffer->ptr, PAGESIZE, size) != 0) {
-      perror("posix_memalign");
+    rc = posix_memalign((void **)&buffer->ptr, PAGESIZE, size);
+    if (rc != 0) {
+      fprintf(stderr,
+              "...bust: posix_memalign failed: %s\n",
+              strerror(rc));
       return 1;
     }
   }

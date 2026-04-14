@@ -1,9 +1,11 @@
 #include "bench_args.h"
+#include "bench_latency.h"
 #include "bench_numa.h"
 #include "bench_time.h"
 
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -11,12 +13,43 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+static int write_latency_samples_if_requested(const double *latencies,
+                                              size_t sample_count) {
+  const char *path = getenv("DIRECT_RW_LATENCY_FILE");
+  FILE *fp;
+
+  if (!path || path[0] == '\0')
+    return 0;
+
+  fp = fopen(path, "w");
+  if (!fp) {
+    perror("fopen latency file");
+    return 1;
+  }
+
+  for (size_t i = 0; i < sample_count; i++) {
+    if (fprintf(fp, "%.9f\n", latencies[i] * 1000.0) < 0) {
+      fclose(fp);
+      fprintf(stderr, "...bust: could not write latency samples to %s\n", path);
+      return 1;
+    }
+  }
+
+  if (fclose(fp) != 0) {
+    perror("fclose latency file");
+    return 1;
+  }
+
+  return 0;
+}
+
 struct write_worker_args {
   int fd;
   const char *buffer;
   size_t block_size;
   long start_block;
   long end_block;
+  double *latencies;
   ssize_t error_code;
   long error_block_index;
   ssize_t short_write_size;
@@ -56,7 +89,9 @@ static void *write_worker_main(void *arg) {
 
   for (long block = worker->start_block; block < worker->end_block; block++) {
     off_t offset = (off_t)block * (off_t)worker->block_size;
+    double io_t1 = now_sec();
     ssize_t written = pwrite(worker->fd, worker->buffer, worker->block_size, offset);
+    double io_t2 = now_sec();
 
     if (written < 0) {
       worker->error_code = errno;
@@ -70,6 +105,8 @@ static void *write_worker_main(void *arg) {
       worker->short_write_size = written;
       return NULL;
     }
+
+    worker->latencies[block] = io_t2 - io_t1;
   }
 
   return NULL;
@@ -102,7 +139,8 @@ static int run_parallel_writes(int fd,
                                const char *buffer,
                                long block_count,
                                size_t block_size,
-                               int writer_count) {
+                               int writer_count,
+                               double *latencies) {
   pthread_t *threads;
   struct write_worker_args *workers;
   int result = 0;
@@ -126,9 +164,14 @@ static int run_parallel_writes(int fd,
     workers[i].block_size = block_size;
     workers[i].start_block = start_block;
     workers[i].end_block = end_block;
+    workers[i].latencies = latencies;
 
-    if (pthread_create(&threads[i], NULL, write_worker_main, &workers[i]) != 0) {
-      perror("pthread_create");
+    int rc = pthread_create(&threads[i], NULL, write_worker_main, &workers[i]);
+    if (rc != 0) {
+      fprintf(stderr,
+              "...bust: pthread_create worker %d failed: %s\n",
+              i,
+              strerror(rc));
       result = 1;
       created = i;
       goto join_threads;
@@ -139,8 +182,12 @@ static int run_parallel_writes(int fd,
 
 join_threads:
   for (int i = 0; i < created; i++) {
-    if (pthread_join(threads[i], NULL) != 0) {
-      perror("pthread_join");
+    int rc = pthread_join(threads[i], NULL);
+    if (rc != 0) {
+      fprintf(stderr,
+              "...bust: pthread_join worker %d failed: %s\n",
+              i,
+              strerror(rc));
       result = 1;
     }
   }
@@ -173,6 +220,8 @@ join_threads:
 int main(int argc, char **argv) {
   struct bench_config config;
   struct bench_buffer buffer;
+  struct latency_stats latency_stats;
+  double *latencies;
   int writer_count;
 
   if (parse_bench_config(argc, argv, &config) != 0)
@@ -180,6 +229,13 @@ int main(int argc, char **argv) {
 
   if (alloc_bench_buffer(&buffer, (size_t)config.block_size) != 0)
     return 1;
+
+  latencies = calloc((size_t)config.block_count, sizeof(*latencies));
+  if (!latencies) {
+    perror("calloc");
+    free_bench_buffer(&buffer);
+    return 1;
+  }
 
   // Fill buffer
   srand(0);
@@ -189,6 +245,7 @@ int main(int argc, char **argv) {
 
   writer_count = get_writer_count_from_env();
   if (writer_count < 0) {
+    free(latencies);
     free_bench_buffer(&buffer);
     return 1;
   }
@@ -202,6 +259,7 @@ int main(int argc, char **argv) {
   int fd = open(config.path, flags, S_IRWXU);
   if (fd < 0) {
     perror("open");
+    free(latencies);
     free_bench_buffer(&buffer);
     return 1;
   }
@@ -223,17 +281,21 @@ int main(int argc, char **argv) {
                                   config.block_count,
                                   (size_t)config.block_size) != 0) {
     close(fd);
+    free(latencies);
     free_bench_buffer(&buffer);
     return 1;
   }
 
   if (writer_count == 0) {
     for (long i = 0; i < config.block_count; i++) {
+      double io_t1 = now_sec();
       written_bytes = write(fd, buffer.ptr, (size_t)config.block_size);
+      double io_t2 = now_sec();
 
       if (written_bytes < 0) {
         perror("write");
         close(fd);
+        free(latencies);
         free_bench_buffer(&buffer);
         return 1;
       }
@@ -242,19 +304,23 @@ int main(int argc, char **argv) {
         fprintf(stderr, "...bust: short write: got %zd expected %ld\n",
                 written_bytes, config.block_size);
         close(fd);
+        free(latencies);
         free_bench_buffer(&buffer);
         return 1;
       }
 
       total += (unsigned long long)written_bytes;
+      latencies[i] = io_t2 - io_t1;
     }
   } else {
     if (run_parallel_writes(fd,
                             buffer.ptr,
                             config.block_count,
                             (size_t)config.block_size,
-                            writer_count) != 0) {
+                            writer_count,
+                            latencies) != 0) {
       close(fd);
+      free(latencies);
       free_bench_buffer(&buffer);
       return 1;
     }
@@ -272,6 +338,7 @@ int main(int argc, char **argv) {
   if (fdatasync(fd) != 0) {
     perror("fdatasync");
     close(fd);
+    free(latencies);
     free_bench_buffer(&buffer);
     return 1;
   }
@@ -299,7 +366,36 @@ int main(int argc, char **argv) {
     printf("%llu bytes written\n", total);
   }
 
+  if (compute_latency_stats(latencies,
+                            (size_t)config.block_count,
+                            &latency_stats) != 0) {
+    fprintf(stderr, "...bust: could not compute latency stats\n");
+    close(fd);
+    free(latencies);
+    free_bench_buffer(&buffer);
+    return 1;
+  }
+
+  if (latency_stats.sample_count > 0) {
+    printf("...info: write latency ms avg=%.6f min=%.6f p50=%.6f p95=%.6f p99=%.6f max=%.6f\n",
+           latency_stats.avg_sec * 1000.0,
+           latency_stats.min_sec * 1000.0,
+           latency_stats.p50_sec * 1000.0,
+           latency_stats.p95_sec * 1000.0,
+           latency_stats.p99_sec * 1000.0,
+           latency_stats.max_sec * 1000.0);
+  }
+
+  if (write_latency_samples_if_requested(latencies,
+                                         (size_t)config.block_count) != 0) {
+    close(fd);
+    free(latencies);
+    free_bench_buffer(&buffer);
+    return 1;
+  }
+
   close(fd);
+  free(latencies);
   free_bench_buffer(&buffer);
 
   double write_time = t2 - t1;

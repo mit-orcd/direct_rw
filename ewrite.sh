@@ -5,9 +5,11 @@ started=0
 succeeded=0
 block_size=1048576
 block_count=102400
-path="$1"
+verbose=0
 pids=()
 outfiles=()
+latfiles=()
+success_latfiles=()
 
 sum_write=0
 sum_sync=0
@@ -15,31 +17,45 @@ max_write=0
 max_sync=0
 max_total_job=0
 
+args=()
+for arg in "$@"; do
+  case "$arg" in
+    --verbose)
+      verbose=1
+      ;;
+    *)
+      args+=("$arg")
+      ;;
+  esac
+done
+
+path="${args[0]}"
+
 if ! [ -d "$path" ]; then
   echo "...bust: path [$path] doesn't exist"
   exit 1
 fi
 
-if [ -n "$2" ]; then
-  fstart="$2"
+if [ -n "${args[1]}" ]; then
+  fstart="${args[1]}"
 else
   fstart="1"
 fi
 
-if [ -n "$3" ]; then
-  fend="$3"
+if [ -n "${args[2]}" ]; then
+  fend="${args[2]}"
 else
   fend="10"
 fi
 
 pad=${#fend}
 
-if [ -n "$4" ]; then
-  block_count="$4"
+if [ -n "${args[3]}" ]; then
+  block_count="${args[3]}"
 fi
 
-if [ -n "$5" ]; then
-  block_size="$5"
+if [ -n "${args[4]}" ]; then
+  block_size="${args[4]}"
 fi
 
 tmpdir=$(mktemp -d)
@@ -48,18 +64,30 @@ trap 'rm -rf "$tmpdir"' EXIT
 for s in $(seq "$fstart" "$fend"); do
   i=$(printf "%0${pad}d" "$s")
   outfile="$tmpdir/dat$i.out"
-  "./ewrite" "$path/dat$i" "$block_count" "$block_size" >"$outfile" 2>&1 &
+  latfile="$tmpdir/dat$i.lat"
+  DIRECT_RW_LATENCY_FILE="$latfile" "./ewrite" "$path/dat$i" "$block_count" "$block_size" >"$outfile" 2>&1 &
   pids+=("$!")
   outfiles+=("$outfile")
+  latfiles+=("$latfile")
   ((started++))
 done
 
 for idx in "${!pids[@]}"; do
   pid="${pids[$idx]}"
   outfile="${outfiles[$idx]}"
+  latfile="${latfiles[$idx]}"
+  job_name=$(basename "$outfile" .out)
 
   if wait "$pid"; then
     ((succeeded++))
+    success_latfiles+=("$latfile")
+
+    if [ "$verbose" -eq 1 ]; then
+      latency_line=$(grep -F "...info: write latency ms" "$outfile" | tail -n 1)
+      if [ -n "$latency_line" ]; then
+        echo "...info: $job_name $latency_line"
+      fi
+    fi
 
     # Expect the final line to be: write_time,fdatasync_time
     csv_line=$(tail -n 1 "$outfile")
@@ -91,6 +119,37 @@ for idx in "${!pids[@]}"; do
     cat "$outfile"
   fi
 done
+
+if [ "${#success_latfiles[@]}" -gt 0 ]; then
+  latency_summary=$(sort -n "${success_latfiles[@]}" 2>/dev/null | awk '
+    {
+      values[++count] = $1
+      sum += $1
+      sumsq += ($1 * $1)
+      if (count == 1 || $1 < min) min = $1
+      if (count == 1 || $1 > max) max = $1
+    }
+    END {
+      if (count == 0)
+        exit 1
+
+      p50_idx = int((count - 1) * 50 / 100) + 1
+      p95_idx = int((count - 1) * 95 / 100) + 1
+      p99_idx = int((count - 1) * 99 / 100) + 1
+
+      mean = sum / count
+      variance = (sumsq / count) - (mean * mean)
+      if (variance < 0)
+        variance = 0
+      stddev = sqrt(variance)
+
+      printf "samples=%d avg=%.6f stddev=%.6f min=%.6f p50=%.6f p95=%.6f p99=%.6f max=%.6f\n", count, mean, stddev, min, values[p50_idx], values[p95_idx], values[p99_idx], max
+    }
+  ')
+  if [ -n "$latency_summary" ]; then
+    echo "...info: aggregate write latency ms $latency_summary"
+  fi
+fi
 
 t_end=$(date +%s,%N)
 _s1=$(echo "$t_start" | cut -d',' -f1)
