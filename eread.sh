@@ -84,6 +84,16 @@ for idx in "${!pids[@]}"; do
     success_latfiles+=("$latfile")
 
     if [ "$verbose" -eq 1 ]; then
+      pin_line=$(grep -F "...info: pinned process to CPU" "$outfile" | tail -n 1)
+      if [ -n "$pin_line" ]; then
+        pinned_cpu=$(echo "$pin_line" | awk '{print $NF}')
+        echo "...info: $job_name pinned to CPU $pinned_cpu"
+      elif grep -Fq "...info: NUMA disabled, using default aligned allocation" "$outfile"; then
+        echo "...info: $job_name not pinned (NUMA disabled)"
+      else
+        echo "...warn: $job_name did not report CPU pinning status"
+      fi
+
       latency_line=$(grep -F "...info: read latency ms" "$outfile" | tail -n 1)
       if [ -n "$latency_line" ]; then
         echo "...info: $job_name $latency_line"

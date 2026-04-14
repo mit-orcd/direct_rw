@@ -7,6 +7,32 @@
 #include <stdlib.h>
 #include <string.h>
 
+static int numa_enabled_from_env(void) {
+  const char *value = getenv("DIRECT_RW_NUMA");
+
+  if (!value || value[0] == '\0')
+    return 0;
+
+  if (strcmp(value, "1") == 0 ||
+      strcmp(value, "true") == 0 ||
+      strcmp(value, "TRUE") == 0 ||
+      strcmp(value, "yes") == 0 ||
+      strcmp(value, "YES") == 0)
+    return 1;
+
+  if (strcmp(value, "0") == 0 ||
+      strcmp(value, "false") == 0 ||
+      strcmp(value, "FALSE") == 0 ||
+      strcmp(value, "no") == 0 ||
+      strcmp(value, "NO") == 0)
+    return 0;
+
+  fprintf(stderr,
+          "...warn: unrecognized DIRECT_RW_NUMA=%s, NUMA remains disabled\n",
+          value);
+  return 0;
+}
+
 int choose_numa_node_for_buffer(size_t needed_bytes) {
   if (numa_available() < 0) {
     printf("...info: NUMA not available, using default allocation\n");
@@ -81,18 +107,22 @@ int alloc_bench_buffer(struct bench_buffer *buffer, size_t size) {
   buffer->used_numa = 0;
   buffer->size = size;
 
-  cpu = sched_getcpu();
-  if (cpu >= 0)
-    pin_process_to_cpu(cpu);
-  else
-    printf("...info: could not determine current CPU, leaving process unpinned\n");
+  if (numa_enabled_from_env()) {
+    cpu = sched_getcpu();
+    if (cpu >= 0)
+      pin_process_to_cpu(cpu);
+    else
+      printf("...info: could not determine current CPU, leaving process unpinned\n");
 
-  node = choose_numa_node_for_buffer(size);
+    node = choose_numa_node_for_buffer(size);
 
-  if (node >= 0) {
-    buffer->ptr = numa_alloc_onnode(size, node);
-    if (buffer->ptr)
-      buffer->used_numa = 1;
+    if (node >= 0) {
+      buffer->ptr = numa_alloc_onnode(size, node);
+      if (buffer->ptr)
+        buffer->used_numa = 1;
+    }
+  } else {
+    printf("...info: NUMA disabled, using default aligned allocation\n");
   }
 
   if (!buffer->ptr) {

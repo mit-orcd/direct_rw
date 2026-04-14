@@ -149,7 +149,7 @@ Example:
 
 The shell wrappers launch one benchmark process per file and then summarize the timing results across all successful jobs.
 
-When called with `--verbose`, the wrappers relay each benchmark's per-I/O latency line before the final aggregate summary. `eread.sh` computes total volume from the actual bytes each job reports, so EOF and short reads are reflected in the summary.
+When called with `--verbose`, the wrappers report each successful benchmark process's CPU-pinning status and relay each benchmark's per-I/O latency line before the final aggregate summary. `eread.sh` computes total volume from the actual bytes each job reports, so EOF and short reads are reflected in the summary.
 
 ### `ewrite.sh`
 
@@ -180,6 +180,7 @@ Example:
 
 The script reports:
 
+- one per-file CPU-pinning-status line for each successful job when called with `--verbose`
 - one per-file write-latency line for each successful job when called with `--verbose`
 - one aggregate write-latency summary across all successful jobs, including standard deviation
 - total elapsed wall-clock time
@@ -207,6 +208,7 @@ Example:
 
 The script reports:
 
+- one per-file CPU-pinning-status line for each successful job when called with `--verbose`
 - one per-file read-latency line for each successful job when called with `--verbose`
 - one aggregate read-latency summary across all successful jobs, including standard deviation
 - total elapsed wall-clock time
@@ -247,15 +249,23 @@ Important details:
 
 ## NUMA Behavior
 
-Both binaries try to keep execution and buffer placement close together on NUMA systems.
+NUMA behavior is disabled by default.
 
-Current behavior:
+To enable it for either binary or either shell wrapper, set:
+
+```bash
+DIRECT_RW_NUMA=1
+```
+
+When enabled, the binaries try to keep execution and buffer placement close together on NUMA systems:
 
 - the process first tries to pin itself to the CPU it is currently running on
 - if NUMA is not available, allocation falls back to standard aligned memory
 - if NUMA is available, the code prefers the NUMA node local to that CPU when enough free space exists
 - otherwise it searches for another node with sufficient free space
 - if NUMA allocation fails, it falls back to `posix_memalign()`
+
+When disabled, the binaries skip CPU pinning and use standard aligned allocation.
 
 The buffer is always aligned to `4096` bytes.
 
