@@ -61,6 +61,7 @@ drivers, not by threads inside a single binary.
 - `ewrite.sh`: parallel multi-file write launcher
 - `eread.sh`: parallel multi-file read launcher
 - `profile.sh`: optional `strace`/`perf` profiling harness
+- `sweep.sh`: optional concurrency scaling sweep
 - `Makefile`: build rules
 
 ## Build Requirements
@@ -240,6 +241,38 @@ default, a ~200 GiB single-process bandwidth run (`perf stat` + `perf record`, c
 between write and read). Tune the bandwidth size with `PROFILE_GB` and `PROFILE_BLOCK`, or skip
 either phase with `--skip-small` / `--skip-big`. `strace` and `perf` must be installed for the
 full set of captures.
+
+## Scaling Sweep (optional)
+
+`sweep.sh` runs `ewrite.sh` / `eread.sh` across a list of stream counts and prints a
+throughput-vs-concurrency table. It drops caches between the write and read phases so reads are
+not served from cache or slowed by write-back destaging.
+
+```bash
+./sweep.sh [--no-drop] [--clean] <directory> [block_count [block_size]]
+```
+
+- `STREAMS` sets the counts to test (default `1 2 4 8 16 32 64`)
+- `SETTLE=<seconds>` sleeps after dropping caches to let the array finish destaging
+- `--no-drop` skips the cache drop; `--clean` removes the `dat*` files when done
+
+Example, testing concurrency at 40 GiB per file:
+
+```bash
+STREAMS="1 2 4 8 16 32 64" ./sweep.sh /mnt/test 40960 1048576
+```
+
+Output:
+
+```text
+==== scaling sweep (GiB/s) ====
+ streams         write          read
+ -------  ------------  ------------
+       1         7.450         7.175
+      16        28.500        28.688
+```
+
+Dropping caches requires root (best-effort otherwise).
 
 ## Output Style
 
