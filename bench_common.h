@@ -15,10 +15,4 @@ struct bench_config {
   long block_size;
 };
 
-struct bench_buffer {
-  char *ptr;
-  int used_numa;
-  size_t size;
-};
-
 #endif

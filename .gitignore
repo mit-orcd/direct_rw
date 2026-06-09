@@ -1,0 +1,11 @@
+# build artifacts
+/ewrite
+/eread
+*.o
+build.log
+
+# profiling output
+/logs/
+
+# editor / tooling
+/.codex
